@@ -1,11 +1,12 @@
 from __future__ import annotations
 
+import itertools
+import math
 import re
 import threading
-import math
-from io import BytesIO
 from collections import Counter
 from dataclasses import dataclass
+from io import BytesIO
 from pathlib import Path
 from tkinter import (
     BOTH,
@@ -36,7 +37,7 @@ except ImportError:  # pragma: no cover - shown in GUI at runtime.
 
 
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp"}
-OUTPUT_MARKERS = ("_stitched_", "_3x2_", "_aligned_", "_landscape_")
+OUTPUT_MARKERS = ("_stitched_", "_3x2_", "_aligned_", "_landscape_", "_compressed_")
 
 
 def natural_key(path: Path) -> list[object]:
@@ -49,13 +50,6 @@ def is_source_image(path: Path) -> bool:
         return False
     lower_name = path.name.lower()
     return not any(marker in lower_name for marker in OUTPUT_MARKERS)
-
-
-def numbered_group_key(path: Path) -> tuple[str, int] | None:
-    match = re.match(r"^(.*?)[_-](\d+)$", path.stem)
-    if not match:
-        return None
-    return match.group(1).lower(), int(match.group(2))
 
 
 def select_image_paths(folder: Path, needed: int | None) -> list[Path]:
@@ -77,6 +71,7 @@ class StitchOptions:
     seam_color_mode: str
     landscape: bool
     align_mode: str
+    optimize_texture: bool
     save_png: bool
     save_jpg: bool
     save_compressed_jpg: bool
@@ -175,17 +170,14 @@ def choose_auto_layout(count: int, tile_w: int, tile_h: int, seam_px: int) -> tu
         out_h = rows * tile_h + (rows + 1) * seam_px
         return rows, cols, f"auto prime layout {rows}x{cols}, images {count}, output {out_w}x{out_h}"
 
-    best: tuple[tuple[float, int, float, int, int], int, int] | None = None
+    best: tuple[tuple[float, int, int, float, int], int, int] | None = None
     for rows in range(1, count + 1):
         cols = (count + rows - 1) // rows
         empty = rows * cols - count
         out_w = cols * tile_w + (cols + 1) * seam_px
         out_h = rows * tile_h + (rows + 1) * seam_px
-        ratio = out_w / out_h
-        ratio_error = abs(math.log(ratio))
+        ratio_error = abs(math.log(out_w / out_h))
         grid_spread = abs(cols - rows)
-        # Empty cells are visually obvious, so they get a modest penalty.
-        # This still allows 2x3 for five images, but keeps six 2:1 tiles at 3x2.
         score = (round(ratio_error, 8) + empty * 0.25, empty, grid_spread, ratio_error, rows * cols)
         if best is None or score < best[0]:
             best = (score, rows, cols)
@@ -196,6 +188,121 @@ def choose_auto_layout(count: int, tile_w: int, tile_h: int, seam_px: int) -> tu
     out_w = cols * tile_w + (cols + 1) * seam_px
     out_h = rows * tile_h + (rows + 1) * seam_px
     return rows, cols, f"auto layout {rows}x{cols}, cells {rows * cols}, images {count}, output {out_w}x{out_h}"
+
+
+def edge_signature(image: Image.Image, side: str) -> tuple[int, ...]:
+    strip = max(3, min(image.width, image.height) // 120)
+    if side == "left":
+        region = image.crop((0, 0, strip, image.height)).resize((1, 128))
+    elif side == "right":
+        region = image.crop((image.width - strip, 0, image.width, image.height)).resize((1, 128))
+    elif side == "top":
+        region = image.crop((0, 0, image.width, strip)).resize((128, 1))
+    elif side == "bottom":
+        region = image.crop((0, image.height - strip, image.width, image.height)).resize((128, 1))
+    else:
+        raise ValueError(f"unknown edge side: {side}")
+    return tuple(value for pixel in region.convert("RGB").getdata() for value in pixel)
+
+
+def signature_diff(a: tuple[int, ...], b: tuple[int, ...]) -> float:
+    if not a or not b:
+        return 0.0
+    return sum(abs(x - y) for x, y in zip(a, b)) / len(a)
+
+
+def build_edge_costs(images: list[Image.Image]) -> tuple[list[list[float]], list[list[float]]]:
+    signatures = [
+        {
+            "left": edge_signature(image, "left"),
+            "right": edge_signature(image, "right"),
+            "top": edge_signature(image, "top"),
+            "bottom": edge_signature(image, "bottom"),
+        }
+        for image in images
+    ]
+    count = len(images)
+    right_to_left = [[0.0 for _ in range(count)] for _ in range(count)]
+    bottom_to_top = [[0.0 for _ in range(count)] for _ in range(count)]
+    for i in range(count):
+        for j in range(count):
+            right_to_left[i][j] = signature_diff(signatures[i]["right"], signatures[j]["left"])
+            bottom_to_top[i][j] = signature_diff(signatures[i]["bottom"], signatures[j]["top"])
+    return right_to_left, bottom_to_top
+
+
+def arrangement_cost(order: list[int], rows: int, cols: int, right_to_left: list[list[float]], bottom_to_top: list[list[float]]) -> float:
+    grid = [[order[row * cols + col] for col in range(cols)] for row in range(rows)]
+    cost = 0.0
+    for row in range(rows):
+        for col in range(cols):
+            current = grid[row][col]
+            right = grid[row][(col + 1) % cols]
+            down = grid[(row + 1) % rows][col]
+            horizontal_weight = 1.0 if col + 1 < cols else 0.75
+            vertical_weight = 1.0 if row + 1 < rows else 0.75
+            cost += right_to_left[current][right] * horizontal_weight
+            cost += bottom_to_top[current][down] * vertical_weight
+    return cost
+
+
+def improve_order_by_swaps(order: list[int], rows: int, cols: int, right_to_left: list[list[float]], bottom_to_top: list[list[float]]) -> tuple[list[int], float]:
+    best_order = order[:]
+    best_cost = arrangement_cost(best_order, rows, cols, right_to_left, bottom_to_top)
+    improved = True
+    passes = 0
+    while improved and passes < 80:
+        improved = False
+        passes += 1
+        for i in range(len(best_order) - 1):
+            for j in range(i + 1, len(best_order)):
+                candidate = best_order[:]
+                candidate[i], candidate[j] = candidate[j], candidate[i]
+                cost = arrangement_cost(candidate, rows, cols, right_to_left, bottom_to_top)
+                if cost + 1e-9 < best_cost:
+                    best_order = candidate
+                    best_cost = cost
+                    improved = True
+    return best_order, best_cost
+
+
+def optimize_texture_order(images: list[Image.Image], rows: int, cols: int) -> tuple[list[Image.Image], str]:
+    count = len(images)
+    if count <= 1 or rows * cols != count:
+        return images, "texture order unchanged"
+
+    right_to_left, bottom_to_top = build_edge_costs(images)
+    natural_order = list(range(count))
+    natural_cost = arrangement_cost(natural_order, rows, cols, right_to_left, bottom_to_top)
+
+    if count <= 8:
+        best_order = natural_order
+        best_cost = natural_cost
+        for permutation in itertools.permutations(range(count)):
+            candidate = list(permutation)
+            cost = arrangement_cost(candidate, rows, cols, right_to_left, bottom_to_top)
+            if cost < best_cost:
+                best_order = candidate
+                best_cost = cost
+    else:
+        candidates = [
+            natural_order,
+            list(reversed(natural_order)),
+            sorted(natural_order, key=lambda idx: sum(right_to_left[idx]) + sum(bottom_to_top[idx])),
+        ]
+        best_order = natural_order
+        best_cost = natural_cost
+        for candidate in candidates:
+            improved_order, cost = improve_order_by_swaps(candidate, rows, cols, right_to_left, bottom_to_top)
+            if cost < best_cost:
+                best_order = improved_order
+                best_cost = cost
+
+    if best_order == natural_order:
+        return images, f"texture order unchanged, edge cost {natural_cost:.2f}"
+
+    optimized = [images[index] for index in best_order]
+    return optimized, f"texture order optimized, edge cost {natural_cost:.2f}->{best_cost:.2f}, order {','.join(str(i + 1) for i in best_order)}"
 
 
 def output_base_name(folder: Path, rows: int, cols: int, options: StitchOptions, tile_w: int, tile_h: int) -> str:
@@ -226,7 +333,6 @@ def save_compressed_jpg(image: Image.Image, out_path: Path, target_bytes: int = 
             out_path.write_bytes(best_data)
             return len(best_data), best_quality, subsampling
 
-    # Preserve visual quality over hitting 1 MB exactly when the image is too detailed.
     size, quality, subsampling, data = min(attempts, key=lambda item: (abs(item[0] - target_bytes), -item[1]))
     out_path.write_bytes(data)
     return size, quality, subsampling
@@ -284,6 +390,11 @@ def stitch_folder(folder: Path, options: StitchOptions) -> list[Path]:
             rows, cols = options.rows, options.cols
             layout_label = f"manual layout {rows}x{cols}, images {len(prepared)}"
 
+        if options.optimize_texture:
+            prepared, texture_label = optimize_texture_order(prepared, rows, cols)
+        else:
+            texture_label = "texture optimization off"
+
         out_w = cols * tile_w + (cols + 1) * options.seam_px
         out_h = rows * tile_h + (rows + 1) * options.seam_px
         canvas = Image.new("RGB", (out_w, out_h), seam_color)
@@ -300,6 +411,7 @@ def stitch_folder(folder: Path, options: StitchOptions) -> list[Path]:
             uncompressed_dir.mkdir(parents=True, exist_ok=True)
         if options.save_compressed_jpg:
             compressed_dir.mkdir(parents=True, exist_ok=True)
+
         base_name = output_base_name(folder, rows, cols, options, tile_w, tile_h)
         outputs: list[Path] = []
         if options.save_png:
@@ -329,6 +441,7 @@ def stitch_folder(folder: Path, options: StitchOptions) -> list[Path]:
                         f"output_size={canvas.width}x{canvas.height}",
                         f"layout={layout_label}",
                         f"size_rule={size_label}",
+                        f"texture={texture_label}",
                         f"seam={options.seam_px}px exact_grid {seam_label}",
                         f"compressed_jpg={compressed_size} bytes, quality {compressed_quality}, subsampling {compressed_subsampling}",
                     ]
@@ -345,8 +458,8 @@ class TileStitcherApp:
     def __init__(self) -> None:
         self.root = Tk()
         self.root.title("Tile Stitcher - 瓷砖拼图工具")
-        self.root.geometry("820x640")
-        self.root.minsize(760, 600)
+        self.root.geometry("840x680")
+        self.root.minsize(780, 620)
 
         self.input_dir = StringVar()
         self.output_dir = StringVar()
@@ -357,6 +470,7 @@ class TileStitcherApp:
         self.seam_color = StringVar(value="auto")
         self.align_mode = StringVar(value="crop_or_pad")
         self.landscape = BooleanVar(value=True)
+        self.optimize_texture = BooleanVar(value=True)
         self.save_png = BooleanVar(value=True)
         self.save_jpg = BooleanVar(value=True)
         self.save_compressed_jpg = BooleanVar(value=True)
@@ -383,6 +497,7 @@ class TileStitcherApp:
         Checkbutton(layout_box, text="自动行列（尽量接近正方形）", variable=self.auto_layout).grid(row=1, column=0, columnspan=2, sticky="w", pady=(8, 0))
         Checkbutton(layout_box, text="长边横向", variable=self.landscape).grid(row=2, column=0, sticky="w", pady=(8, 0))
         Checkbutton(layout_box, text="包含更深层子文件夹", variable=self.recursive).grid(row=2, column=1, sticky="w", pady=(8, 0))
+        Checkbutton(layout_box, text="纹理连续优化（按边缘相似度自动排序）", variable=self.optimize_texture).grid(row=3, column=0, columnspan=3, sticky="w", pady=(8, 0))
 
         color_box = LabelFrame(outer, text="拼缝颜色", padx=10, pady=8)
         color_box.pack(fill=X, pady=4)
@@ -407,8 +522,8 @@ class TileStitcherApp:
 
         self.log = ScrolledText(outer, height=18)
         self.log.pack(fill=BOTH, expand=True)
-        self.write_log("选择总文件夹后点击“开始拼合”。每个材质子文件夹会优先识别编号图组，例如 _01 到 _06。")
-        self.write_log("自动行列会根据图片数量和横版单片比例，选择尽量接近正方形的行列组合。取消勾选则使用手动行/列。")
+        self.write_log("选择总文件夹后点击“开始拼合”。每个材质子文件夹会直接使用文件夹里的图片，按文件名自然排序。")
+        self.write_log("纹理连续优化会调整图片排列顺序，尽量降低内部拼缝和外边缘平铺时的纹理突变。")
 
     def _folder_row(self, parent: Frame, label_text: str, var: StringVar, command) -> Frame:
         row = Frame(parent)
@@ -475,6 +590,7 @@ class TileStitcherApp:
             seam_color_mode=self.seam_color.get(),
             landscape=self.landscape.get(),
             align_mode=self.align_mode.get(),
+            optimize_texture=self.optimize_texture.get(),
             save_png=self.save_png.get(),
             save_jpg=self.save_jpg.get(),
             save_compressed_jpg=self.save_compressed_jpg.get(),
