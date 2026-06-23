@@ -37,7 +37,7 @@ except ImportError:  # pragma: no cover - shown in GUI at runtime.
 
 
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp"}
-OUTPUT_MARKERS = ("_stitched_", "_3x2_", "_aligned_", "_landscape_", "_compressed_")
+OUTPUT_MARKERS = ("_stitched_", "_3x2_", "_aligned_", "_landscape_", "_compressed_", "_压缩", "_未压缩")
 
 
 def natural_key(path: Path) -> list[object]:
@@ -306,8 +306,7 @@ def optimize_texture_order(images: list[Image.Image], rows: int, cols: int) -> t
 
 
 def output_base_name(folder: Path, rows: int, cols: int, options: StitchOptions, tile_w: int, tile_h: int) -> str:
-    orient = "landscape" if options.landscape else "portrait"
-    return f"{folder.name}_stitched_{rows}x{cols}_{orient}_{tile_w}x{tile_h}_{options.seam_px}px"
+    return folder.name.strip() or "stitched"
 
 
 def save_compressed_jpg(image: Image.Image, out_path: Path, target_bytes: int = 1_000_000) -> tuple[int, int, int]:
@@ -415,15 +414,15 @@ def stitch_folder(folder: Path, options: StitchOptions) -> list[Path]:
         base_name = output_base_name(folder, rows, cols, options, tile_w, tile_h)
         outputs: list[Path] = []
         if options.save_png:
-            out_path = uncompressed_dir / f"{base_name}.png"
+            out_path = uncompressed_dir / f"{base_name}_未压缩.png"
             canvas.save(out_path)
             outputs.append(out_path)
         if options.save_jpg:
-            out_path = uncompressed_dir / f"{base_name}.jpg"
+            out_path = uncompressed_dir / f"{base_name}_未压缩.jpg"
             canvas.save(out_path, quality=100, subsampling=0)
             outputs.append(out_path)
         if options.save_compressed_jpg:
-            out_path = compressed_dir / f"{base_name}_compressed_1MB.jpg"
+            out_path = compressed_dir / f"{base_name}_压缩.jpg"
             compressed_size, compressed_quality, compressed_subsampling = save_compressed_jpg(canvas, out_path)
             outputs.append(out_path)
         else:
