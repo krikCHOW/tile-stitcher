@@ -1,0 +1,16 @@
+build/
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+*.spec
+
+# Local test output
+outputs/
+test_output/
+
+# OS/editor files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
